@@ -23,7 +23,7 @@ fn create_header_map(headers: &BTreeMap<String, String>) -> anyhow::Result<heade
     let mut header_map = headers::HeaderMap::new();
     for (key, value) in headers {
         let key = HeaderName::from_bytes(key.as_bytes())?;
-        let value = HeaderValue::from_str(value.as_str())?;
+        let value = HeaderValue::from_bytes(value.as_bytes())?;
         header_map.insert(key, value);
     }
     Ok(header_map)
