@@ -88,7 +88,7 @@ impl<'js> FromJs<'js> for WorkerRequest {
                     to: "HeaderName",
                     message: Some(e.to_string()),
                 })?,
-                HeaderValue::from_str(v.as_str()).map_err(|e| rquickjs::Error::FromJs {
+                HeaderValue::from_bytes(v.as_bytes()).map_err(|e| rquickjs::Error::FromJs {
                     from: "string",
                     to: "headers::HeaderValue",
                     message: Some(e.to_string()),
@@ -263,7 +263,7 @@ mod test {
         let mut headers = HeaderMap::new();
         headers.insert(
             HeaderName::from_static("x-unusual-header"),
-            HeaderValue::from_str("\u{1F680}").unwrap(),
+            HeaderValue::from_bytes("\u{1F680}".as_bytes()).unwrap(),
         );
         let response = crate::core::http::Response {
             status: reqwest::StatusCode::OK,
