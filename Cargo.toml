@@ -47,7 +47,7 @@ aws-sdk-dsql = { version = "1" }
 aws-sdk-s3 = { version = "1" }
 aws-types = "1"
 deadpool = { version = "0.13", features = ["managed", "rt_tokio_1"] }
-deadpool-postgres = { version = "0.14" }
+deadpool-postgres = { version = "0.15" }
 postgres-types = { version = "0.2", features = [
   "with-serde_json-1",
   "with-chrono-0_4",
