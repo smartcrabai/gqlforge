@@ -78,7 +78,7 @@ http-cache-reqwest = { version = "1.0.0-alpha.5", features = [
 ], default-features = false, optional = true }
 hyper-rustls = { version = "0.27", optional = true, features = ["http2"] }
 inquire = { version = "0.9.3", optional = true }
-mimalloc = { version = "0.1.48", default-features = false, optional = true }
+mimalloc = { version = "3.0.0", default-features = false, optional = true }
 opentelemetry-otlp = { version = "0.33", features = [
   "trace",
   "logs",
