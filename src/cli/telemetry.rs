@@ -60,7 +60,7 @@ static RESOURCE: std::sync::LazyLock<Resource> = std::sync::LazyLock::new(|| {
         .with_service_name("gqlforge")
         .with_attributes([KeyValue::new(
             opentelemetry_semantic_conventions::resource::SERVICE_VERSION,
-            option_env!("APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            env!("CARGO_PKG_VERSION"),
         )])
         .build()
 });

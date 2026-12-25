@@ -1,5 +1,3 @@
-use std::sync::LazyLock;
-
 use crate::cli::fmt::Fmt;
 use crate::core::blueprint::Blueprint;
 use crate::core::http::API_URL_PREFIX;
@@ -9,9 +7,6 @@ use crate::core::rest::{EndpointSet, Unchecked};
 pub const GQLFORGE_RC: &str = ".gqlforgerc.graphql";
 pub const GRAPHQL_RC: &str = ".graphqlrc.yml";
 pub const GQLFORGE_RC_SCHEMA: &str = ".gqlforgerc.schema.json";
-
-pub static TRACKER: LazyLock<gqlforge_tracker::Tracker> =
-    LazyLock::new(gqlforge_tracker::Tracker::default);
 
 pub(super) fn log_endpoint_set(endpoint_set: &EndpointSet<Unchecked>) {
     let mut endpoints = endpoint_set.get_endpoints().clone();

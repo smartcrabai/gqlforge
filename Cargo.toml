@@ -171,7 +171,6 @@ dotenvy = "0.15.7"
 gqlforge-chunk = { path = "gqlforge-chunk", version = "0.1.12" }
 gqlforge-hasher = { path = "gqlforge-hasher", version = "0.1.12" }
 gqlforge-macros = { path = "gqlforge-macros", version = "0.1.12" }
-gqlforge-tracker = { path = "gqlforge-tracker", version = "0.1.12", optional = true }
 gqlforge-typedefs-common = { path = "./gqlforge-typedefs-common", version = "0.1.12" }
 gqlforge-valid = { workspace = true }
 headers = { workspace = true }
@@ -274,7 +273,6 @@ cli = [
   "opentelemetry_sdk/testing",
   "opentelemetry_sdk/rt-tokio",
   "dep:opentelemetry-otlp",
-  "dep:gqlforge-tracker",
   "dep:gqlforge-http-cache",
   "dep:gqlforge-version",
   "dep:tower",
@@ -313,7 +311,6 @@ members = [
   "gqlforge-fixtures",
   # TODO: Re-enable when opentelemetry ecosystem stabilizes on 0.32
   # "gqlforge-upstream-grpc",
-  "gqlforge-tracker",
   "gqlforge-hasher",
   "gqlforge-http-cache",
   "gqlforge-version",

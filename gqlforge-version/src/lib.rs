@@ -19,10 +19,13 @@ impl Version {
     }
 }
 
-pub const VERSION: Version = match option_env!("APP_VERSION") {
-    Some(version) => Version::new(version),
-    None => Version::new(concat!(env!("CARGO_PKG_VERSION"), "-dev")),
-};
+/// Only debug builds are marked as `-dev`, so a release needs no build-time
+/// configuration to report its version.
+pub const VERSION: Version = Version::new(if cfg!(debug_assertions) {
+    concat!(env!("CARGO_PKG_VERSION"), "-dev")
+} else {
+    env!("CARGO_PKG_VERSION")
+});
 
 #[cfg(test)]
 mod tests {
@@ -30,8 +33,8 @@ mod tests {
 
     #[test]
     fn test_default_version() {
-        assert_eq!(VERSION.as_str(), concat!(env!("CARGO_PKG_VERSION"), "-dev"));
-        assert!(VERSION.is_dev());
+        assert!(VERSION.as_str().starts_with(env!("CARGO_PKG_VERSION")));
+        assert_eq!(VERSION.is_dev(), cfg!(debug_assertions));
     }
 
     #[test]

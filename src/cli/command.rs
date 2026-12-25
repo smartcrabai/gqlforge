@@ -1,6 +1,5 @@
 use clap::{Parser, Subcommand};
 use gqlforge_version::VERSION;
-use strum_macros::Display;
 
 const ABOUT: &str = r"
    __        _ __           ____
@@ -16,7 +15,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-#[derive(Subcommand, Display)]
+#[derive(Subcommand)]
 pub enum Command {
     /// Starts the GraphQL server on the configured port
     Start {
