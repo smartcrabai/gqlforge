@@ -6,9 +6,16 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "docs/**"
+      # Zola updates only change this file
+      - ".github/workflows/build-website.yml"
 
 jobs:
   deploy:
+    name: Build Docs
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -30,6 +37,7 @@ jobs:
         working-directory: docs
 
       - name: Deploy to Cloudflare Pages
+        if: github.event_name != 'pull_request'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
