@@ -15,6 +15,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  QUINT_VERSION: 0.35.0
+
 jobs:
   test:
     name: Run Tests
@@ -33,7 +36,17 @@ jobs:
 
       # Generates the traces for the model-based tests
       - name: Install Quint
-        run: npm install --global @informalsystems/quint@0.35.0
+        run: npm install --global "@informalsystems/quint@$QUINT_VERSION"
+
+      - name: Cache Quint evaluator
+        uses: actions/cache@v6
+        with:
+          path: ~/.quint
+          key: quint-evaluator-${{ runner.os }}-${{ runner.arch }}-${{ env.QUINT_VERSION }}
+
+      # Quint downloads it on first use, and the tests hide why that failed
+      - name: Fetch Quint evaluator
+        run: quint run specs/redis_listener.qnt --max-samples 1
 
       - name: Run cargo llvm-cov test
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
@@ -56,7 +69,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Quint
-        run: npm install --global @informalsystems/quint@0.35.0
+        run: npm install --global "@informalsystems/quint@$QUINT_VERSION"
 
       - name: Check Redis listener spec
         run: quint verify specs/redis_listener.qnt --invariant=safe --backend=tlc
