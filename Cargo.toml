@@ -242,6 +242,7 @@ opentelemetry-proto = { version = "0.33", default-features = false, features = [
 ] }
 markdown = "1.0.0"
 pretty_assertions = "1.4.1"
+quint-connect = "0.1.2"
 stripmargin = "0.1.1"
 tempfile = "3.24.0"
 test-log = { version = "0.2.19", default-features = false, features = [
@@ -290,6 +291,9 @@ force_jit = []
 
 [lints]
 workspace = true
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 allow_attributes = "deny"

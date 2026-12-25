@@ -1,4 +1,5 @@
 /target
+/_apalache-out
 /.idea
 /.vscode
 /.cache
