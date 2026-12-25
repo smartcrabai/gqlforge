@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use futures_util::{StreamExt, TryFutureExt};
+use futures_util::StreamExt;
 use gqlrs::dynamic::{self, FieldFuture, FieldValue, SchemaBuilder, TypeRef};
 use gqlrs_value::ConstValue;
 use tracing::Instrument;
@@ -70,14 +70,15 @@ fn to_type(def: &Definition) -> dynamic::Type {
         Definition::Object(def) => {
             let mut object = dynamic::Object::new(def.name.clone());
             for field in &def.fields {
+                // named after the schema, as the response path carries client
+                // chosen aliases
+                let span_name = format!("{}.{}", def.name, field.name);
                 let field = field.clone();
                 let type_ref = TypeRef::from(&field.of_type);
                 let field_name = &field.name.clone();
 
-                let mut dyn_schema_field = dynamic::Field::new(
-                    field_name,
-                    type_ref.clone(),
-                    move |ctx| {
+                let mut dyn_schema_field =
+                    dynamic::Field::new(field_name, type_ref.clone(), move |ctx| {
                         // region: HOT CODE
                         // --------------------------------------------------
                         //                HOT CODE STARTS HERE
@@ -102,7 +103,7 @@ fn to_type(def: &Definition) -> dynamic::Type {
                             Some(expr) => {
                                 let span = tracing::info_span!(
                                     "field_resolver",
-                                    otel.name = ctx.path_node.map(|p| p.to_string()).unwrap_or(field_name.clone()), graphql.returnType = %type_ref
+                                    otel.name = span_name.as_str(), graphql.returnType = %type_ref
                                 );
 
                                 let expr = expr.to_owned();
@@ -111,8 +112,13 @@ fn to_type(def: &Definition) -> dynamic::Type {
                                         let ctx: ResolverContext = ctx.into();
                                         let ctx = &mut EvalContext::new(req_ctx, &ctx);
 
-                                        let value =
-                                            expr.eval(ctx).await.map_err(|err| err.extend())?;
+                                        let value = expr.eval(ctx).await.map_err(|err| {
+                                            tracing::error!(
+                                                error.type = err.kind(),
+                                                "field resolver failed"
+                                            );
+                                            err.extend()
+                                        })?;
 
                                         if let ConstValue::Null = value {
                                             Ok(FieldValue::NONE)
@@ -120,8 +126,7 @@ fn to_type(def: &Definition) -> dynamic::Type {
                                             Ok(Some(to_field_value(value)))
                                         }
                                     }
-                                    .instrument(span)
-                                    .inspect_err(|err| tracing::error!(?err)),
+                                    .instrument(span),
                                 )
                             }
                         }
@@ -130,8 +135,7 @@ fn to_type(def: &Definition) -> dynamic::Type {
                         //                HOT CODE ENDS HERE
                         // --------------------------------------------------
                         // endregion: hot_code
-                    },
-                );
+                    });
                 if let Some(description) = &field.description {
                     dyn_schema_field = dyn_schema_field.description(description);
                 }

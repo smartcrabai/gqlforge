@@ -129,9 +129,8 @@ impl SelectionField {
         let name = field.name().to_owned();
         let args = field
             .arguments()
-            .map_err(|err| {
-                tracing::warn!("Failed to resolve arguments for field {name}, due to error: {err}");
-                err
+            .inspect_err(|_| {
+                tracing::warn!("Failed to resolve arguments for field {name}");
             })
             .unwrap_or_default()
             .into_iter()

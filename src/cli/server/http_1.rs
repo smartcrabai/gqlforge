@@ -71,7 +71,8 @@ pub async fn start_http_1(
                         match handle_sse_request(req, sc.app_ctx.clone()).await {
                             Ok(resp) => Ok(resp.map(Either::Right)),
                             Err(e) => {
-                                tracing::error!("SSE handler error: {}", e);
+                                // the message can quote the request body
+                                tracing::error!("SSE handler error");
                                 let body =
                                     Full::new(bytes::Bytes::from(format!(r#"{{"error": "{e}"}}"#)));
                                 Ok(http::Response::builder()

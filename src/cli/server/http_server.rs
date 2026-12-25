@@ -43,14 +43,35 @@ impl Server {
         let server_config =
             Arc::new(ServerConfig::new(blueprint.clone(), endpoints, &s3_configs).await?);
 
-        init_opentelemetry(blueprint.telemetry.clone(), &server_config.app_ctx.runtime).await?;
+        let telemetry =
+            init_opentelemetry(blueprint.telemetry.clone(), &server_config.app_ctx.runtime).await?;
 
-        match blueprint.server.http.clone() {
-            Http::HTTP2 { cert, key } => {
-                start_http_2(server_config, cert, key, self.server_up_sender).await
+        let server_up_sender = self.server_up_sender;
+        let server = async move {
+            match blueprint.server.http.clone() {
+                Http::HTTP2 { cert, key } => {
+                    start_http_2(server_config, cert, key, server_up_sender).await
+                }
+                Http::HTTP1 => start_http_1(server_config, server_up_sender).await,
             }
-            Http::HTTP1 => start_http_1(server_config, self.server_up_sender).await,
-        }
+        };
+
+        // without an exporter there is nothing to flush, so termination
+        // signals keep their default behavior
+        let Some(telemetry) = telemetry else {
+            return server.await;
+        };
+
+        // handlers are installed before the server is polled, so that a signal
+        // received right after start up is not lost
+        let signal = shutdown_signal()?;
+        let result = tokio::select! {
+            result = server => result,
+            () = signal => Ok(()),
+        };
+        telemetry.shutdown().await;
+
+        result
     }
 
     /// Starts the server in its own multithreaded Runtime
@@ -71,4 +92,30 @@ impl Server {
 
         result
     }
+}
+
+/// Resolves on SIGTERM or SIGINT. The handlers are installed on call.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    })
+}
+
+/// Resolves on Ctrl+C. The handler is installed on call.
+#[cfg(windows)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+
+    Ok(async move {
+        interrupt.recv().await;
+    })
 }

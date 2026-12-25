@@ -4,6 +4,7 @@ use std::sync::{Arc, PoisonError};
 
 use anyhow::Result;
 use bytes::Bytes;
+use futures_util::TryFutureExt;
 use gqlrs::ServerError;
 use http::header::{self, CONTENT_TYPE, HeaderValue};
 use http::request::Parts;
@@ -25,6 +26,7 @@ use crate::core::app_context::AppContext;
 use crate::core::blueprint::telemetry::TelemetryExporter;
 use crate::core::config::{PrometheusExporter, PrometheusFormat};
 use crate::core::gqlrs_hyper::{GraphQLRequestLike, GraphQLResponse};
+use crate::core::ir::Error;
 use crate::core::jit::JITExecutor;
 
 pub const API_URL_PREFIX: &str = "/api";
@@ -116,10 +118,7 @@ pub async fn graphql_request<T: DeserializeOwned + GraphQLRequestLike>(
             Ok(resp)
         }
         Err(err) => {
-            tracing::error!(
-                "Failed to parse request: {}",
-                String::from_utf8_lossy(&bytes)
-            );
+            tracing::error!(error.type = "invalid_request", "Failed to parse request");
 
             let mut response = gqlrs::Response::default();
             let server_error = ServerError::new(format!("Unexpected GraphQL Request: {err}"), None);
@@ -265,7 +264,7 @@ async fn handle_rest_apis(
             "REST",
             otel.name = format!("REST {} {}", request.method(), p_request.path.as_str()),
             otel.kind = ?SpanKind::Server,
-            { HTTP_REQUEST_METHOD } = %request.method(),
+            { HTTP_REQUEST_METHOD } = telemetry::method_name(request.method()),
             { HTTP_ROUTE } = http_route
         );
         return async {
@@ -283,6 +282,9 @@ async fn handle_rest_apis(
             update_response_headers(&mut response, &req_ctx, &app_ctx);
             Ok(response)
         }
+        .inspect_err(|err: &anyhow::Error| {
+            tracing::error!(error.type = Error::kind_of(err), "REST request failed");
+        })
         .instrument(span)
         .await;
     }
@@ -326,6 +328,7 @@ async fn handle_request_inner<T: DeserializeOwned + GraphQLRequestLike>(
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "application/json")
                 .body(Full::new(Bytes::from(r#"{"message": "ready"}"#)))?;
+            req_counter.set_http_route(health_check_endpoint);
             Ok(status_response)
         }
         Method::GET => {
@@ -333,6 +336,7 @@ async fn handle_request_inner<T: DeserializeOwned + GraphQLRequestLike>(
                 app_ctx.blueprint.telemetry.export.as_ref()
                 && req.uri().path() == prometheus.path
             {
+                req_counter.set_http_route(&prometheus.path);
                 return prometheus_metrics(prometheus);
             }
 
@@ -349,12 +353,11 @@ async fn handle_request_inner<T: DeserializeOwned + GraphQLRequestLike>(
 
 #[tracing::instrument(
     skip_all,
-    err,
     fields(
         otel.name = "request",
         otel.kind = ?SpanKind::Server,
-        url.path = %req.uri().path(),
-        http.request.method = %req.method()
+        http.request.method = telemetry::method_name(req.method()),
+        http.route = tracing::field::Empty
     )
 )]
 ///
@@ -383,10 +386,17 @@ pub async fn handle_request<T: DeserializeOwned + GraphQLRequestLike>(
         }
     };
 
+    if let Some(route) = req_counter.http_route() {
+        tracing::Span::current().record(HTTP_ROUTE, route);
+    }
     req_counter.update(&response);
-    if let Ok(response) = &response {
-        let status_code = response.status().as_u16();
-        tracing::Span::current().set_attribute(HTTP_RESPONSE_STATUS_CODE, i64::from(status_code));
+    match &response {
+        Ok(response) => {
+            let status_code = response.status().as_u16();
+            tracing::Span::current()
+                .set_attribute(HTTP_RESPONSE_STATUS_CODE, i64::from(status_code));
+        }
+        Err(err) => tracing::error!(error.type = Error::kind_of(err), "request failed"),
     }
 
     response

@@ -34,7 +34,10 @@ pub async fn introspect(connection_url: &str) -> Result<DatabaseSchema> {
 
     tokio::spawn(async move {
         if let Err(e) = connection.await {
-            tracing::error!("PostgreSQL connection error: {e}");
+            tracing::error!(
+                error.type = super::error_kind(&e),
+                "PostgreSQL connection error"
+            );
         }
     });
 
@@ -92,9 +95,7 @@ pub async fn introspect(connection_url: &str) -> Result<DatabaseSchema> {
         if e.as_db_error().is_some_and(|db_err| {
             db_err.code() == &tokio_postgres::error::SqlState::UNDEFINED_TABLE
         }) {
-            tracing::warn!(
-                "Materialized views not available (pg_catalog.pg_matviews not found): {e}"
-            );
+            tracing::warn!("Materialized views not available (pg_catalog.pg_matviews not found)");
             Ok(vec![])
         } else {
             Err(anyhow::Error::new(e).context("Failed to query materialized views"))

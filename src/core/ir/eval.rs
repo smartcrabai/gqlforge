@@ -13,7 +13,7 @@ use crate::core::json::{JsonLike, JsonObjectLike};
 use crate::core::serde_value_ext::ValueExt;
 
 impl IR {
-    #[tracing::instrument(skip_all, fields(otel.name = %self), err)]
+    #[tracing::instrument(skip_all, fields(otel.name = %self))]
     pub fn eval<'a, 'b, Ctx>(
         &'a self,
         ctx: &'b mut EvalContext<'a, Ctx>,
@@ -22,162 +22,173 @@ impl IR {
         Ctx: ResolverContextLike + Sync,
     {
         Box::pin(async move {
-            match self {
-                IR::ContextPath(path) => Ok(ctx
-                    .path_value(path)
-                    .map_or(gqlrs::Value::Null, std::borrow::Cow::into_owned)),
-                IR::Path(input, path) => {
-                    let inp = input.eval(ctx).await?;
-                    Ok(inp.get_path(path).unwrap_or(&gqlrs::Value::Null).clone())
-                }
-                IR::Dynamic(value) => Ok(value.render_value(ctx)),
-                IR::Protect(auth, access_expr, expr) => {
-                    let verifier = AuthVerifier::from(auth.clone());
-                    let verification = verifier.verify(ctx.request_ctx).await;
-                    let claims = verification.to_result_with_claims()?;
-                    // TODO: auth_claims is stored in request-global shared
-                    // state (Arc<Mutex>). When multiple
-                    // @protected fields with access_expr
-                    // are evaluated concurrently (e.g., via IR::Merge or
-                    // IR::Entity), claims from one field
-                    // can overwrite another's. To fix properly,
-                    // scope claims to EvalContext instead of RequestContext.
-                    if let Some(claims) = claims {
-                        ctx.request_ctx.set_auth_claims(claims);
+            // the error itself can embed request or upstream data
+            let result: Result<ConstValue, Error> = async {
+                match self {
+                    IR::ContextPath(path) => Ok(ctx
+                        .path_value(path)
+                        .map_or(gqlrs::Value::Null, std::borrow::Cow::into_owned)),
+                    IR::Path(input, path) => {
+                        let inp = input.eval(ctx).await?;
+                        Ok(inp.get_path(path).unwrap_or(&gqlrs::Value::Null).clone())
                     }
-                    if let Some(access_expr) = access_expr
-                        && !access_expr.evaluate(ctx).map_err(Error::ExprEval)?
-                    {
-                        return Err(Error::ExprEval("Access denied".into()));
+                    IR::Dynamic(value) => Ok(value.render_value(ctx)),
+                    IR::Protect(auth, access_expr, expr) => {
+                        let verifier = AuthVerifier::from(auth.clone());
+                        let verification = verifier.verify(ctx.request_ctx).await;
+                        let claims = verification.to_result_with_claims()?;
+                        // TODO: auth_claims is stored in request-global shared
+                        // state (Arc<Mutex>). When multiple
+                        // @protected fields with access_expr
+                        // are evaluated concurrently (e.g., via IR::Merge or
+                        // IR::Entity), claims from one field
+                        // can overwrite another's. To fix properly,
+                        // scope claims to EvalContext instead of
+                        // RequestContext.
+                        if let Some(claims) = claims {
+                            ctx.request_ctx.set_auth_claims(claims);
+                        }
+                        if let Some(access_expr) = access_expr
+                            && !access_expr.evaluate(ctx).map_err(Error::ExprEval)?
+                        {
+                            return Err(Error::ExprEval("Access denied".into()));
+                        }
+                        expr.eval(ctx).await
                     }
-                    expr.eval(ctx).await
-                }
-                IR::IO(io) => eval_io(io, ctx).await,
-                IR::Cache(Cache { max_age, io }) => {
-                    let io = &**io;
-                    let key = io.cache_key(ctx);
-                    if let Some(key) = key {
-                        if let Some(val) = ctx.request_ctx.runtime.cache.get(&key).await? {
-                            Ok(val)
+                    IR::IO(io) => eval_io(io, ctx).await,
+                    IR::Cache(Cache { max_age, io }) => {
+                        let io = &**io;
+                        let key = io.cache_key(ctx);
+                        if let Some(key) = key {
+                            if let Some(val) = ctx.request_ctx.runtime.cache.get(&key).await? {
+                                Ok(val)
+                            } else {
+                                let val = eval_io(io, ctx).await?;
+                                ctx.request_ctx
+                                    .runtime
+                                    .cache
+                                    .set(key, val.clone(), max_age.to_owned())
+                                    .await?;
+                                Ok(val)
+                            }
                         } else {
-                            let val = eval_io(io, ctx).await?;
-                            ctx.request_ctx
-                                .runtime
-                                .cache
-                                .set(key, val.clone(), max_age.to_owned())
-                                .await?;
-                            Ok(val)
+                            eval_io(io, ctx).await
                         }
-                    } else {
-                        eval_io(io, ctx).await
                     }
-                }
-                IR::Map(Map { input, map }) => {
-                    fn recursive_map_enum(
-                        val: Result<ConstValue, Error>,
-                        map: &HashMap<String, String>,
-                    ) -> Result<ConstValue, Error> {
-                        match val? {
-                            ConstValue::Null => Ok(ConstValue::Null),
-                            ConstValue::String(key) => {
-                                if let Some(value) = map.get(&key) {
-                                    Ok(ConstValue::String(value.to_owned()))
-                                } else {
-                                    Err(Error::ExprEval(format!("Can't find mapped key: {key}.")))
+                    IR::Map(Map { input, map }) => {
+                        fn recursive_map_enum(
+                            val: Result<ConstValue, Error>,
+                            map: &HashMap<String, String>,
+                        ) -> Result<ConstValue, Error> {
+                            match val? {
+                                ConstValue::Null => Ok(ConstValue::Null),
+                                ConstValue::String(key) => {
+                                    if let Some(value) = map.get(&key) {
+                                        Ok(ConstValue::String(value.to_owned()))
+                                    } else {
+                                        Err(Error::ExprEval(format!(
+                                            "Can't find mapped key: {key}."
+                                        )))
+                                    }
                                 }
+                                ConstValue::List(vec) => {
+                                    let vec = vec
+                                        .into_iter()
+                                        .map(|value| recursive_map_enum(Ok(value), map))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    Ok(ConstValue::List(vec))
+                                }
+                                _ => Err(Error::ExprEval(
+                                    "Mapped key must be either string or array value.".to_owned(),
+                                )),
                             }
-                            ConstValue::List(vec) => {
-                                let vec = vec
-                                    .into_iter()
-                                    .map(|value| recursive_map_enum(Ok(value), map))
-                                    .collect::<Result<Vec<_>, _>>()?;
-                                Ok(ConstValue::List(vec))
-                            }
-                            _ => Err(Error::ExprEval(
-                                "Mapped key must be either string or array value.".to_owned(),
-                            )),
                         }
+                        recursive_map_enum(input.eval(ctx).await, map)
                     }
-                    recursive_map_enum(input.eval(ctx).await, map)
-                }
-                IR::Pipe(first, second) => {
-                    let args = first.eval(&mut ctx.clone()).await?;
-                    let ctx = &mut ctx.with_args(args);
-                    second.eval(ctx).await
-                }
-                IR::Merge(vec) => {
-                    let results: Vec<_> = join_all(vec.iter().map(|ir| {
-                        let mut ctx = ctx.clone();
+                    IR::Pipe(first, second) => {
+                        let args = first.eval(&mut ctx.clone()).await?;
+                        let ctx = &mut ctx.with_args(args);
+                        second.eval(ctx).await
+                    }
+                    IR::Merge(vec) => {
+                        let results: Vec<_> = join_all(vec.iter().map(|ir| {
+                            let mut ctx = ctx.clone();
 
-                        async move { ir.eval(&mut ctx).await }
-                    }))
-                    .await
-                    .into_iter()
-                    .collect::<Result<_, _>>()?;
-
-                    // TODO: This is a very opinionated merge. We should allow
-                    // users to customize how they would
-                    // like to merge the values. In future we should support
-                    // more merging capabilities by adding
-                    // an additional parameter to `Merge`.
-                    Ok(results
+                            async move { ir.eval(&mut ctx).await }
+                        }))
+                        .await
                         .into_iter()
-                        .reduce(super::super::merge_right::MergeRight::merge_right)
-                        .unwrap_or_default())
-                }
-                IR::Discriminate(discriminator, expr) => expr
-                    .eval(ctx)
-                    .await
-                    .and_then(|value| Ok(discriminator.resolve_type(value)?)),
-                IR::Entity(map) => {
-                    let representations = ctx.path_arg(&["representations"]);
+                        .collect::<Result<_, _>>()?;
 
-                    let representations = representations
-                        .as_ref()
-                        .and_then(|repr| repr.as_array())
-                        .ok_or(Error::Entity(
-                            "expected `representations` arg as an array of _Any".to_string(),
-                        ))?;
-
-                    let mut tasks = Vec::with_capacity(representations.len());
-                    for repr in representations {
-                        // TODO: combine errors, instead of fail fast?
-                        let type_name = repr.get_type_name().ok_or(Error::Entity(
-                            "expected __typename to be the part of the representation".to_string(),
-                        ))?;
-
-                        let ir = map.get(type_name).ok_or(Error::Entity(format!(
-                            "Cannot find a resolver for type: `{type_name}`"
-                        )))?;
-
-                        // pass the input for current representation as value in
-                        // context TODO: can we drop
-                        // clone?
-                        let mut ctx = ctx.with_value(repr.clone());
-
-                        tasks.push(async move {
-                            ir.eval(&mut ctx).await.and_then(|mut value| {
-                                // set typename explicitly to reuse it if needed
-                                value.set_type_name(type_name.to_owned())?;
-                                Ok(value)
-                            })
-                        });
+                        // TODO: This is a very opinionated merge. We should
+                        // allow users to customize how they would
+                        // like to merge the values. In future we should support
+                        // more merging capabilities by adding
+                        // an additional parameter to `Merge`.
+                        Ok(results
+                            .into_iter()
+                            .reduce(super::super::merge_right::MergeRight::merge_right)
+                            .unwrap_or_default())
                     }
+                    IR::Discriminate(discriminator, expr) => expr
+                        .eval(ctx)
+                        .await
+                        .and_then(|value| Ok(discriminator.resolve_type(value)?)),
+                    IR::Entity(map) => {
+                        let representations = ctx.path_arg(&["representations"]);
 
-                    let result = join_all(tasks).await;
+                        let representations = representations
+                            .as_ref()
+                            .and_then(|repr| repr.as_array())
+                            .ok_or(Error::Entity(
+                                "expected `representations` arg as an array of _Any".to_string(),
+                            ))?;
 
-                    let entities = result.into_iter().collect::<Result<_, _>>()?;
+                        let mut tasks = Vec::with_capacity(representations.len());
+                        for repr in representations {
+                            // TODO: combine errors, instead of fail fast?
+                            let type_name = repr.get_type_name().ok_or(Error::Entity(
+                                "expected __typename to be the part of the representation"
+                                    .to_string(),
+                            ))?;
 
-                    Ok(ConstValue::List(entities))
-                }
-                IR::Service(sdl) => {
-                    let mut obj = IndexMap::new();
+                            let ir = map.get(type_name).ok_or(Error::Entity(format!(
+                                "Cannot find a resolver for type: `{type_name}`"
+                            )))?;
 
-                    obj.insert_key("sdl", ConstValue::string(sdl.into()));
+                            // pass the input for current representation as
+                            // value in context TODO: can we drop
+                            // clone?
+                            let mut ctx = ctx.with_value(repr.clone());
 
-                    Ok(ConstValue::object(obj))
+                            tasks.push(async move {
+                                ir.eval(&mut ctx).await.and_then(|mut value| {
+                                    // set typename explicitly to reuse it if
+                                    // needed
+                                    value.set_type_name(type_name.to_owned())?;
+                                    Ok(value)
+                                })
+                            });
+                        }
+
+                        let result = join_all(tasks).await;
+
+                        let entities = result.into_iter().collect::<Result<_, _>>()?;
+
+                        Ok(ConstValue::List(entities))
+                    }
+                    IR::Service(sdl) => {
+                        let mut obj = IndexMap::new();
+
+                        obj.insert_key("sdl", ConstValue::string(sdl.into()));
+
+                        Ok(ConstValue::object(obj))
+                    }
                 }
             }
+            .await;
+
+            result.inspect_err(|err| tracing::error!(error.type = err.kind(), "evaluation failed"))
         })
     }
 }

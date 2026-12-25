@@ -68,7 +68,6 @@ tokio-postgres-rustls = { version = "0.14" }
 
 # Dependencies specific to CLI must have optional = true and be added to the default feature.
 
-ctrlc = { version = "3.5.1", optional = true }
 gqlforge-http-cache = { path = "gqlforge-http-cache", version = "0.1.10", optional = true }
 gqlforge-version = { path = "./gqlforge-version", version = "0.1.10", optional = true }
 http-cache-reqwest = { version = "1.0.0-alpha.5", features = [
@@ -237,6 +236,10 @@ http-cache-semantics = { version = "3", default-features = false, features = [
 httpmock = { version = "0.9", features = ["http2"] }
 insta = { workspace = true }
 maplit = "1.0.2"
+opentelemetry-proto = { version = "0.33", default-features = false, features = [
+  "gen-tonic-messages",
+  "trace",
+] }
 markdown = "1.0.0"
 pretty_assertions = "1.4.1"
 quint-connect = "0.1.2"
@@ -258,6 +261,7 @@ js = ["dep:rquickjs"]
 cli = [
   "tokio/fs",
   "tokio/rt-multi-thread",
+  "tokio/signal",
   "reqwest/gzip",
   "dep:mimalloc",
   "dep:http-cache-reqwest",
@@ -273,7 +277,6 @@ cli = [
   "dep:gqlforge-tracker",
   "dep:gqlforge-http-cache",
   "dep:gqlforge-version",
-  "dep:ctrlc",
   "dep:tower",
   "dep:tower-http",
 ]
