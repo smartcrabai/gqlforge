@@ -316,6 +316,16 @@ fn pg_epoch() -> chrono::NaiveDateTime {
         .expect("00:00:00 is a valid time")
 }
 
+/// `None` when the result exceeds chrono's calendar, not PostgreSQL's.
+fn date_from_pg_days(days: i32) -> Option<chrono::NaiveDate> {
+    pg_epoch_date().checked_add_signed(chrono::Duration::days(i64::from(days)))
+}
+
+/// `None` when the result exceeds chrono's calendar, not PostgreSQL's.
+fn timestamp_from_pg_micros(us: i64) -> Option<chrono::NaiveDateTime> {
+    pg_epoch().checked_add_signed(chrono::Duration::microseconds(us))
+}
+
 pub(super) fn format_timestamp(raw: &[u8]) -> anyhow::Result<String> {
     let us = i64::from_be_bytes(raw.try_into()?);
     if us == i64::MAX {
@@ -324,7 +334,9 @@ pub(super) fn format_timestamp(raw: &[u8]) -> anyhow::Result<String> {
     if us == i64::MIN {
         return Ok("-infinity".to_string());
     }
-    let dt = pg_epoch() + chrono::Duration::microseconds(us);
+    let Some(dt) = timestamp_from_pg_micros(us) else {
+        anyhow::bail!("TIMESTAMP out of supported range: {us} microseconds from 2000-01-01");
+    };
     Ok(dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string())
 }
 
@@ -336,8 +348,10 @@ pub(super) fn format_timestamptz(raw: &[u8]) -> anyhow::Result<String> {
     if us == i64::MIN {
         return Ok("-infinity".to_string());
     }
-    let dt = pg_epoch().and_utc() + chrono::Duration::microseconds(us);
-    Ok(dt.to_rfc3339())
+    let Some(dt) = timestamp_from_pg_micros(us) else {
+        anyhow::bail!("TIMESTAMPTZ out of supported range: {us} microseconds from 2000-01-01");
+    };
+    Ok(dt.and_utc().to_rfc3339())
 }
 
 pub(super) fn format_date(raw: &[u8]) -> anyhow::Result<String> {
@@ -348,7 +362,9 @@ pub(super) fn format_date(raw: &[u8]) -> anyhow::Result<String> {
     if days == i32::MIN {
         return Ok("-infinity".to_string());
     }
-    let d = pg_epoch_date() + chrono::Duration::days(i64::from(days));
+    let Some(d) = date_from_pg_days(days) else {
+        anyhow::bail!("DATE out of supported range: {days} days from 2000-01-01");
+    };
     Ok(d.to_string())
 }
 
@@ -792,5 +808,48 @@ mod tests {
         raw.extend_from_slice(&0u16.to_be_bytes()); // sign
         raw.extend_from_slice(&0i16.to_be_bytes()); // dscale
         assert!(parse_pg_numeric(&raw).is_err());
+    }
+
+    #[test]
+    fn test_format_date_out_of_range() {
+        // About year 300000: valid in PostgreSQL, beyond chrono's calendar.
+        let raw = 108_842_265i32.to_be_bytes();
+        let err = format_date(&raw).unwrap_err();
+        assert!(err.to_string().contains("out of supported range"));
+    }
+
+    #[test]
+    fn test_format_timestamp_out_of_range() {
+        // About year 290000: valid in PostgreSQL, beyond chrono's calendar.
+        let raw = (105_190_000i64 * 86_400_000_000).to_be_bytes();
+        let err = format_timestamp(&raw).unwrap_err();
+        assert!(err.to_string().contains("out of supported range"));
+    }
+
+    #[test]
+    fn test_format_timestamptz_out_of_range() {
+        // About year 290000: valid in PostgreSQL, beyond chrono's calendar.
+        let raw = (105_190_000i64 * 86_400_000_000).to_be_bytes();
+        let err = format_timestamptz(&raw).unwrap_err();
+        assert!(err.to_string().contains("out of supported range"));
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    #[kani::proof]
+    fn date_from_pg_days_never_panics() {
+        let days: i32 = kani::any();
+        let date = super::date_from_pg_days(days);
+        kani::cover!(date.is_some());
+        kani::cover!(date.is_none());
+    }
+
+    #[kani::proof]
+    fn timestamp_from_pg_micros_never_panics() {
+        let us: i64 = kani::any();
+        let ts = super::timestamp_from_pg_micros(us);
+        kani::cover!(ts.is_some());
+        kani::cover!(ts.is_none());
     }
 }

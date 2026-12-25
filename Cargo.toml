@@ -289,6 +289,9 @@ force_jit = []
 [lints]
 workspace = true
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace.lints.clippy]
 allow_attributes = "deny"
 dbg_macro = "deny"
