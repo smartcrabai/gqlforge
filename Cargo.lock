@@ -2207,7 +2207,7 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
 name = "gqlforge"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "async-recursion",
@@ -2335,11 +2335,11 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-chunk"
-version = "0.1.10"
+version = "0.1.11"
 
 [[package]]
 name = "gqlforge-fixtures"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "convert_case 0.12.0",
  "derive_more",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-formatter"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "pretty_graphql",
  "thiserror 2.0.24",
@@ -2356,14 +2356,14 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-hasher"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "fxhash",
 ]
 
 [[package]]
 name = "gqlforge-http-cache"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "http",
  "http-cache",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-macros"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-tracker"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-typedefs"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "anyhow",
  "gqlforge",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-typedefs-common"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "gqlrs",
  "schemars",
@@ -2432,7 +2432,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-valid"
-version = "0.1.10"
+version = "0.1.11"
 dependencies = [
  "derive_setters",
  "http",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "gqlforge-version"
-version = "0.1.10"
+version = "0.1.11"
 
 [[package]]
 name = "gqlrs"
