@@ -80,7 +80,7 @@ pub fn check_for_update() {
         return;
     }
 
-    let name: &str = "takumi3488/gqlforge";
+    let name: &str = "smartcrabai/gqlforge";
 
     let informer = update_informer::new(registry::GitHub, name, VERSION.as_str());
 

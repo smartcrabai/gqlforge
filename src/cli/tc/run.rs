@@ -2,7 +2,6 @@ use anyhow::Result;
 use clap::Parser;
 use dotenvy::dotenv;
 
-use super::helpers::TRACKER;
 use super::validate_rc::validate_rc_config_files;
 use super::{check, r#gen, init, start};
 use crate::cli::command::{Cli, Command};
@@ -21,15 +20,6 @@ pub async fn run() -> Result<()> {
     }
     let cli = Cli::parse();
     std::thread::spawn(update_checker::check_for_update);
-    // Initialize ping event every 60 seconds
-    let () = TRACKER.init_ping(tokio::time::Duration::from_mins(1));
-
-    // Dispatch the command as an event
-    let _ = TRACKER
-        .dispatch(gqlforge_tracker::EventKind::Command(
-            cli.command.to_string(),
-        ))
-        .await;
 
     run_command(cli).await
 }
