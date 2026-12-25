@@ -239,6 +239,7 @@ insta = { workspace = true }
 maplit = "1.0.2"
 markdown = "1.0.0"
 pretty_assertions = "1.4.1"
+quint-connect = "0.1.2"
 stripmargin = "0.1.1"
 tempfile = "3.24.0"
 test-log = { version = "0.2.19", default-features = false, features = [

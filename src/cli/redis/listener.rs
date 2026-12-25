@@ -59,6 +59,28 @@ fn is_transient_redis_error(err: &redis::RedisError) -> bool {
         || err.is_connection_refusal()
 }
 
+/// The write half of a Pub/Sub connection, behind a trait so that tests can
+/// stand in for the Redis server.
+#[async_trait::async_trait]
+trait ChannelSink: Send {
+    async fn subscribe(&mut self, channel: &str) -> redis::RedisResult<()>;
+    async fn unsubscribe(&mut self, channel: &str) -> redis::RedisResult<()>;
+}
+
+#[async_trait::async_trait]
+impl ChannelSink for PubSubSink {
+    async fn subscribe(&mut self, channel: &str) -> redis::RedisResult<()> {
+        PubSubSink::subscribe(self, channel).await
+    }
+
+    async fn unsubscribe(&mut self, channel: &str) -> redis::RedisResult<()> {
+        PubSubSink::unsubscribe(self, channel).await
+    }
+}
+
+type Senders = Arc<DashMap<String, broadcast::Sender<String>>>;
+type SharedSink = Arc<tokio::sync::Mutex<Option<Box<dyn ChannelSink>>>>;
+
 pub struct RedisListener {
     /// A lightweight, unconnected handle. Cloned to open the dedicated
     /// connections used by `subscribe()`'s background driver and by every
@@ -68,7 +90,7 @@ pub struct RedisListener {
     /// `SubscriptionGuard` can hold its own handle to the map and clean up
     /// its entry on drop, independent of the lifetime of any particular
     /// `&self` borrow.
-    senders: Arc<DashMap<String, broadcast::Sender<String>>>,
+    senders: Senders,
     /// The write half of the current Pub/Sub connection, produced by
     /// splitting `redis::aio::PubSub`. `None` while disconnected.
     /// `PubSubSink` is cheap to lock briefly: `subscribe()` (external
@@ -77,7 +99,7 @@ pub struct RedisListener {
     /// Wrapped in `Arc` for the same reason as `senders`: `SubscriptionGuard`
     /// needs it to issue a best-effort `UNSUBSCRIBE` after `subscribe()`
     /// itself has returned.
-    sink: Arc<tokio::sync::Mutex<Option<PubSubSink>>>,
+    sink: SharedSink,
 }
 
 impl RedisListener {
@@ -141,7 +163,7 @@ impl RedisListener {
 
                     {
                         let mut sink_guard = self.sink.lock().await;
-                        *sink_guard = Some(new_sink);
+                        *sink_guard = Some(Box::new(new_sink));
                     }
 
                     backoff_ms = INITIAL_RECONNECT_DELAY_MS;
@@ -227,32 +249,45 @@ impl RedisListener {
         }
     }
 
-    /// Registers a new subscriber for `channel` in the `senders` map,
-    /// returning the shared broadcast sender (call `.subscribe()` on it to
-    /// get a receiver) together with a `SubscriptionGuard` that
-    /// unregisters the channel once that receiver (and every other clone
-    /// of it) is dropped.
+    /// Registers a new subscriber for `channel` in the `senders` map. The
+    /// channel is unregistered once every `Subscription` to it is dropped.
+    ///
+    /// The receiver is created while the map entry is locked: a registered
+    /// subscriber without one would be invisible to a concurrent
+    /// `SubscriptionGuard`, which would then remove the entry under it.
     ///
     /// This only manages the in-process `senders`/broadcast bookkeeping;
     /// it never touches the Redis connection, so it works (and is tested)
     /// without a connected Pub/Sub sink.
-    fn register_subscriber(&self, channel: &str) -> (broadcast::Sender<String>, SubscriptionGuard) {
-        let tx = match self.senders.entry(channel.to_string()) {
-            Entry::Occupied(e) => e.get().clone(),
+    fn register_subscriber(&self, channel: &str) -> Subscription {
+        let rx = match self.senders.entry(channel.to_string()) {
+            Entry::Occupied(e) => e.get().subscribe(),
             Entry::Vacant(e) => {
-                let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
-                e.insert(tx.clone());
-                tx
+                let (tx, rx) = broadcast::channel(BROADCAST_CAPACITY);
+                e.insert(tx);
+                rx
             }
         };
 
-        let guard = SubscriptionGuard {
-            channel: channel.to_string(),
-            senders: self.senders.clone(),
-            sink: self.sink.clone(),
-        };
+        Subscription {
+            rx,
+            _guard: SubscriptionGuard {
+                channel: channel.to_string(),
+                senders: self.senders.clone(),
+                sink: self.sink.clone(),
+            },
+        }
+    }
 
-        (tx, guard)
+    /// Asks Redis to deliver `channel` over the current connection.
+    async fn issue_subscribe(&self, channel: &str) -> anyhow::Result<()> {
+        let mut sink_guard = self.sink.lock().await;
+        let sink = sink_guard
+            .as_mut()
+            .ok_or_else(|| anyhow!("Redis Pub/Sub listener not connected"))?;
+        sink.subscribe(channel)
+            .await
+            .map_err(|e| anyhow!("Failed to SUBSCRIBE to channel '{channel}': {e}"))
     }
 
     #[cfg(test)]
@@ -260,26 +295,30 @@ impl RedisListener {
         self.senders.len()
     }
 
-    /// Builds a listener that never spawns the background reconnect driver
-    /// and is never actually connected (`sink` stays `None` forever). Lets
-    /// tests exercise the `senders`/`SubscriptionGuard` bookkeeping in
-    /// `register_subscriber()` in isolation, without a live Redis server.
+    /// Builds a listener that never spawns the background reconnect driver:
+    /// `sink` stays as given, `None` meaning disconnected.
     #[cfg(test)]
-    fn new_disconnected_for_test() -> Self {
+    fn new_for_test(sink: Option<Box<dyn ChannelSink>>) -> Self {
         let client = redis::Client::open("redis://127.0.0.1:6379/0")
             .unwrap_or_else(|e| panic!("URL is statically valid: {e}"));
         Self {
             client,
             senders: Arc::new(DashMap::new()),
-            sink: Arc::new(tokio::sync::Mutex::new(None)),
+            sink: Arc::new(tokio::sync::Mutex::new(sink)),
         }
     }
 }
 
-/// Dropped when a Pub/Sub subscription stream (or the last clone of its
-/// receiver) goes away. If this was the last live receiver for `channel`,
-/// removes the corresponding `senders` entry and, best-effort, asks Redis
-/// to stop delivering the channel.
+/// A registered subscriber. Fields drop in declaration order, so `rx` is
+/// already gone from `Sender::receiver_count()` when `_guard` reads it.
+struct Subscription {
+    rx: broadcast::Receiver<String>,
+    _guard: SubscriptionGuard,
+}
+
+/// Dropped with its `Subscription`. If that held the last live receiver for
+/// `channel`, removes the corresponding `senders` entry and, best-effort,
+/// asks Redis to stop delivering the channel.
 ///
 /// Without this, a client that subscribes to a unique, disposable channel
 /// name and then disconnects (channels are rendered from GraphQL arguments
@@ -287,25 +326,18 @@ impl RedisListener {
 /// behind forever: both this map and the server's Pub/Sub table would grow
 /// without bound as an attacker (or just churn) mints new channel names.
 ///
-/// Ordering: in `subscribe()`'s `stream::unfold` state tuple, this guard is
-/// placed *after* the `broadcast::Receiver`. The unfold closure contains an
-/// `.await`, so its captured locals are dropped in declaration order when
-/// the generator itself is dropped -- meaning the receiver is dropped
-/// first (decrementing `Sender::receiver_count()`) before this guard's
-/// `Drop` runs and reads that count.
-///
 /// Race safety: `DashMap::remove_if`'s predicate runs while holding the
-/// shard's write lock, so it can't race a concurrent `subscribe()` call for
-/// the same channel. Either that call has already cloned a live receiver
-/// (the predicate observes a non-zero count and skips removal), or it
-/// hasn't reached the map yet and will simply `insert` a fresh `Sender`
-/// right after this one is removed. A stale `Sender` from that brief
-/// handover window has no receivers and is never looked up again once
-/// replaced, so it's harmless.
+/// shard's write lock, and `register_subscriber()` takes its receiver under
+/// the same lock. A concurrent `subscribe()` for the same channel has
+/// therefore either registered a receiver (the predicate observes a
+/// non-zero count and skips removal), or hasn't reached the map yet and
+/// will simply `insert` a fresh `Sender` after this one is removed.
+///
+/// `specs/redis_listener.qnt` models this protocol.
 struct SubscriptionGuard {
     channel: String,
-    senders: Arc<DashMap<String, broadcast::Sender<String>>>,
-    sink: Arc<tokio::sync::Mutex<Option<PubSubSink>>>,
+    senders: Senders,
+    sink: SharedSink,
 }
 
 impl Drop for SubscriptionGuard {
@@ -320,30 +352,41 @@ impl Drop for SubscriptionGuard {
             return;
         }
 
-        let channel = self.channel.clone();
-        let sink = self.sink.clone();
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
-                rt.spawn(async move {
-                    let mut sink_guard = sink.lock().await;
-                    if let Some(sink) = sink_guard.as_mut()
-                        && let Err(e) = sink.unsubscribe(&channel).await
-                    {
-                        warn!(
-                            error = %e,
-                            channel = %channel,
-                            "Failed to UNSUBSCRIBE from Redis Pub/Sub channel after last subscriber disconnected"
-                        );
-                    }
-                });
+                rt.spawn(unsubscribe_if_unused(
+                    self.channel.clone(),
+                    self.senders.clone(),
+                    self.sink.clone(),
+                ));
             }
             Err(_) => {
                 warn!(
-                    channel = %channel,
+                    channel = %self.channel,
                     "No Tokio runtime available to send Redis UNSUBSCRIBE after last subscriber disconnected"
                 );
             }
         }
+    }
+}
+
+/// Sends `UNSUBSCRIBE` unless `channel` has been registered again since this
+/// was spawned. Checked under the sink lock, so a subscriber registering
+/// after the check can only issue its `SUBSCRIBE` after our `UNSUBSCRIBE`.
+async fn unsubscribe_if_unused(channel: String, senders: Senders, sink: SharedSink) {
+    let mut sink_guard = sink.lock().await;
+    let Some(sink) = sink_guard.as_mut() else {
+        return;
+    };
+    if senders.contains_key(&channel) {
+        return;
+    }
+    if let Err(e) = sink.unsubscribe(&channel).await {
+        warn!(
+            error = %e,
+            channel = %channel,
+            "Failed to UNSUBSCRIBE from Redis Pub/Sub channel after last subscriber disconnected"
+        );
     }
 }
 
@@ -358,36 +401,26 @@ impl RedisListenerIO for RedisListener {
             .await
             .map_err(|e| anyhow!("Redis Pub/Sub listener not ready: {e}"))?;
 
-        let (tx, guard) = self.register_subscriber(channel);
-
-        {
-            let mut sink_guard = self.sink.lock().await;
-            let sink = sink_guard
-                .as_mut()
-                .ok_or_else(|| anyhow!("Redis Pub/Sub listener not connected"))?;
-            sink.subscribe(channel)
-                .await
-                .map_err(|e| anyhow!("Failed to SUBSCRIBE to channel '{channel}': {e}"))?;
-        }
+        let subscription = self.register_subscriber(channel);
+        self.issue_subscribe(channel).await?;
 
         let ch = channel.to_string();
-        let rx = tx.subscribe();
         let stream = stream::unfold(
-            (rx, payload_type, guard),
-            move |(mut rx, payload_type, guard)| {
+            (subscription, payload_type),
+            move |(mut subscription, payload_type)| {
                 let ch = ch.clone();
                 async move {
-                    match rx.recv().await {
+                    match subscription.rx.recv().await {
                         Ok(raw_payload) => {
                             let value = decode_payload(&raw_payload, &payload_type);
-                            Some((Ok(value), (rx, payload_type, guard)))
+                            Some((Ok(value), (subscription, payload_type)))
                         }
                         Err(broadcast::error::RecvError::Closed) => None,
                         Err(broadcast::error::RecvError::Lagged(n)) => Some((
                             Err(anyhow!(
                                 "Broadcast channel lagged (channel '{ch}'): skipped {n} messages"
                             )),
-                            (rx, payload_type, guard),
+                            (subscription, payload_type),
                         )),
                     }
                 }
@@ -531,11 +564,65 @@ fn entry_to_const_value(
 }
 
 #[cfg(test)]
+mod mbt;
+
+#[cfg(test)]
 mod tests {
     #![expect(clippy::unwrap_used, reason = "test code")]
+    use std::collections::HashSet;
+    use std::sync::{Mutex, PoisonError};
+
+    use futures_util::FutureExt;
     use redis::Value;
+    use tokio::sync::Semaphore;
 
     use super::*;
+
+    /// Stands in for the Redis server. Each `SUBSCRIBE` waits for a permit,
+    /// so tests decide when it completes.
+    #[derive(Clone)]
+    pub(super) struct FakeSink {
+        channels: Arc<Mutex<HashSet<String>>>,
+        permits: Arc<Semaphore>,
+    }
+
+    impl FakeSink {
+        pub(super) fn new(permits: usize) -> Self {
+            Self {
+                channels: Arc::default(),
+                permits: Arc::new(Semaphore::new(permits)),
+            }
+        }
+
+        pub(super) fn is_subscribed(&self, channel: &str) -> bool {
+            self.channels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(channel)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChannelSink for FakeSink {
+        async fn subscribe(&mut self, channel: &str) -> redis::RedisResult<()> {
+            if let Ok(permit) = self.permits.acquire().await {
+                permit.forget();
+            }
+            self.channels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(channel.to_string());
+            Ok(())
+        }
+
+        async fn unsubscribe(&mut self, channel: &str) -> redis::RedisResult<()> {
+            self.channels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(channel);
+            Ok(())
+        }
+    }
 
     #[test]
     fn new_with_invalid_url_fails() {
@@ -599,34 +686,65 @@ mod tests {
     /// `register_subscriber()`, so it needs no live Redis server.
     #[tokio::test]
     async fn subscription_guard_removes_sender_once_all_receivers_drop() {
-        let listener = RedisListener::new_disconnected_for_test();
+        let listener = RedisListener::new_for_test(None);
 
-        let (tx1, guard1) = listener.register_subscriber("channel");
-        let rx1 = tx1.subscribe();
-        let (tx2, guard2) = listener.register_subscriber("channel");
-        let rx2 = tx2.subscribe();
+        let first = listener.register_subscriber("channel");
+        let second = listener.register_subscriber("channel");
 
         // Both calls resolved to the same channel, so there is exactly one
         // entry shared by two subscribers.
         assert_eq!(listener.senders_len(), 1);
 
-        drop(rx1);
-        drop(guard1);
-        // `rx2` is still alive, so the entry must not be removed yet.
+        drop(first);
+        // `second` is still alive, so the entry must not be removed yet.
         assert_eq!(
             listener.senders_len(),
             1,
             "entry removed while a receiver is still alive"
         );
 
-        drop(rx2);
-        drop(guard2);
+        drop(second);
         // No receivers remain: the last guard to drop must remove the entry.
         assert_eq!(
             listener.senders_len(),
             0,
             "entry not removed after the last receiver dropped"
         );
+    }
+
+    #[tokio::test]
+    async fn subscriber_keeps_receiving_when_last_other_leaves_during_subscribe() {
+        let server = FakeSink::new(1);
+        let listener = RedisListener::new_for_test(Some(Box::new(server.clone())));
+        let first = listener
+            .subscribe("channel", RedisPayloadType::Text)
+            .await
+            .unwrap();
+
+        let mut joining = listener.subscribe("channel", RedisPayloadType::Text);
+        assert!((&mut joining).now_or_never().is_none());
+        drop(first);
+        server.permits.add_permits(1);
+        let mut stream = joining.await.unwrap();
+        // Let any spawned UNSUBSCRIBE run.
+        tokio::task::yield_now().await;
+
+        assert!(server.is_subscribed("channel"));
+        listener.send_notification("channel", "hello".to_string());
+        let received = stream.next().now_or_never().flatten().unwrap().unwrap();
+        assert_eq!(received, ConstValue::String("hello".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cancelled_subscribe_releases_the_channel() {
+        let listener = RedisListener::new_for_test(Some(Box::new(FakeSink::new(0))));
+
+        let mut pending = listener.subscribe("channel", RedisPayloadType::Text);
+        assert!((&mut pending).now_or_never().is_none());
+        assert_eq!(listener.senders_len(), 1);
+        drop(pending);
+
+        assert_eq!(listener.senders_len(), 0);
     }
 
     #[test]
