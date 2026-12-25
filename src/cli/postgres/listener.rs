@@ -7,8 +7,9 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use futures_util::stream;
 use gqlrs_value::ConstValue;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::broadcast;
-use tokio_postgres::AsyncMessage;
+use tokio_postgres::{AsyncMessage, Client, Connection};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::core::config::PostgresPayloadType;
@@ -21,7 +22,8 @@ const CLIENT_INIT_POLL_INTERVAL_MS: u64 = 100;
 
 pub struct PostgresListener {
     senders: DashMap<String, broadcast::Sender<String>>,
-    client: tokio::sync::Mutex<Option<tokio_postgres::Client>>,
+    /// `None` while disconnected.
+    client: tokio::sync::Mutex<Option<Client>>,
 }
 
 impl PostgresListener {
@@ -56,45 +58,9 @@ impl PostgresListener {
         loop {
             match crate::core::postgres::make_tls_connect() {
                 Ok(tls) => match tokio_postgres::connect(url.as_str(), tls).await {
-                    Ok((new_client, connection)) => {
-                        {
-                            let mut client_guard = self.client.lock().await;
-                            *client_guard = Some(new_client);
-                        }
-
+                    Ok((client, connection)) => {
                         backoff_ms = INITIAL_RECONNECT_DELAY_MS;
-                        self.reissue_listen_all().await;
-
-                        let mut conn = connection;
-
-                        info!("PostgreSQL listener connection established");
-
-                        loop {
-                            match futures_util::future::poll_fn(|cx| conn.poll_message(cx)).await {
-                                Some(Ok(AsyncMessage::Notification(notification))) => {
-                                    let channel = notification.channel().to_string();
-                                    let payload = notification.payload().to_string();
-                                    self.send_notification(&channel, payload);
-                                }
-                                Some(Ok(AsyncMessage::Notice(notice))) => {
-                                    debug!(severity = %notice.severity(), "PostgreSQL notice");
-                                }
-                                Some(Ok(_)) => {
-                                    trace!("PostgreSQL async message");
-                                }
-                                Some(Err(e)) => {
-                                    error!(
-                                        error.type = error_kind(&e),
-                                        "PostgreSQL connection lost, will reconnect"
-                                    );
-                                    break;
-                                }
-                                None => {
-                                    info!("PostgreSQL connection closed, will reconnect");
-                                    break;
-                                }
-                            }
-                        }
+                        self.run_connection(client, connection).await;
                     }
                     Err(e) => {
                         error!(
@@ -128,6 +94,57 @@ impl PostgresListener {
         }
     }
 
+    /// Serves one connection until it is lost.
+    ///
+    /// A `Client` request only completes while its `Connection` is polled, so
+    /// the `LISTEN` backlog has to run alongside the message loop.
+    async fn run_connection<S, T>(&self, client: Client, mut connection: Connection<S, T>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        // Owns `connection`: dropping it on exit fails the pending `LISTEN` of
+        // a `subscribe()` call, which would otherwise keep `client` locked.
+        let receive = async move {
+            loop {
+                match futures_util::future::poll_fn(|cx| connection.poll_message(cx)).await {
+                    Some(Ok(AsyncMessage::Notification(notification))) => {
+                        let channel = notification.channel().to_string();
+                        let payload = notification.payload().to_string();
+                        self.send_notification(&channel, payload);
+                    }
+                    Some(Ok(AsyncMessage::Notice(notice))) => {
+                        debug!(severity = %notice.severity(), "PostgreSQL notice");
+                    }
+                    Some(Ok(_)) => {
+                        trace!("PostgreSQL async message");
+                    }
+                    Some(Err(e)) => {
+                        error!(
+                            error.type = error_kind(&e),
+                            "PostgreSQL connection lost, will reconnect"
+                        );
+                        break;
+                    }
+                    None => {
+                        info!("PostgreSQL connection closed, will reconnect");
+                        break;
+                    }
+                }
+            }
+        };
+        let publish = async {
+            self.reissue_listen_all(&client).await;
+            *self.client.lock().await = Some(client);
+            info!("PostgreSQL listener connection established");
+        };
+        tokio::join!(receive, publish);
+
+        // Makes `subscribe()` wait for the next connection instead of using
+        // the dead one.
+        *self.client.lock().await = None;
+    }
+
     async fn wait_for_client(&self, timeout: Duration) -> anyhow::Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -141,13 +158,12 @@ impl PostgresListener {
         }
     }
 
-    async fn reissue_listen_all(&self) {
-        let client_guard = self.client.lock().await;
-        let Some(client) = client_guard.as_ref() else {
-            return;
-        };
-        for entry in &self.senders {
-            let query = format!("LISTEN {}", quote_ident(entry.key()));
+    async fn reissue_listen_all(&self, client: &Client) {
+        // Copied because a map guard held across an await can block the
+        // threads that run other tasks.
+        let channels: Vec<String> = self.senders.iter().map(|e| e.key().clone()).collect();
+        for channel in channels {
+            let query = format!("LISTEN {}", quote_ident(&channel));
             if let Err(e) = client.batch_execute(&query).await {
                 error!(
                     error.type = error_kind(&e),
@@ -241,5 +257,161 @@ impl PostgresListenerIO for PostgresListener {
         });
 
         Ok(Box::pin(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used, reason = "test code")]
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::task::JoinHandle;
+    use tokio::time::timeout;
+    use tokio_postgres::NoTls;
+
+    use super::*;
+
+    /// Time is paused in these tests, so a deadlock hits this at once.
+    const DEADLOCK: Duration = Duration::from_secs(60);
+
+    /// The server end of a connection, speaking just enough of the wire
+    /// protocol to answer `LISTEN`.
+    struct FakeServer(DuplexStream);
+
+    impl FakeServer {
+        async fn read_body(&mut self) -> Vec<u8> {
+            let len = self.0.read_u32().await.unwrap();
+            let mut body = vec![0; len as usize - 4];
+            self.0.read_exact(&mut body).await.unwrap();
+            body
+        }
+
+        async fn send(&mut self, tag: u8, body: &[u8]) {
+            let len = u32::try_from(body.len() + 4).unwrap();
+            self.0.write_u8(tag).await.unwrap();
+            self.0.write_u32(len).await.unwrap();
+            self.0.write_all(body).await.unwrap();
+        }
+
+        async fn expect_query(&mut self, query: &str) {
+            assert_eq!(self.0.read_u8().await.unwrap(), b'Q');
+            let body = self.read_body().await;
+            assert_eq!(String::from_utf8(body).unwrap(), format!("{query}\0"));
+        }
+
+        async fn accept_listen(&mut self, channel: &str) {
+            self.expect_query(&format!("LISTEN \"{channel}\"")).await;
+            self.send(b'C', b"LISTEN\0").await;
+            self.send(b'Z', b"I").await;
+        }
+
+        async fn notify(&mut self, channel: &str, payload: &str) {
+            let mut body = 1_u32.to_be_bytes().to_vec();
+            body.extend_from_slice(format!("{channel}\0{payload}\0").as_bytes());
+            self.send(b'A', &body).await;
+        }
+    }
+
+    fn disconnected_listener() -> Arc<PostgresListener> {
+        Arc::new(PostgresListener {
+            senders: DashMap::new(),
+            client: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    /// Connects `listener` to a new server, as `run_driver()` does. The task
+    /// ends once the connection is lost.
+    async fn connect(listener: &Arc<PostgresListener>) -> (FakeServer, JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let mut server = FakeServer(server_io);
+        let mut config = tokio_postgres::Config::new();
+        config.user("test");
+        let (connected, ()) = tokio::join!(config.connect_raw(client_io, NoTls), async {
+            server.read_body().await;
+            server.send(b'R', &0_u32.to_be_bytes()).await;
+            server.send(b'Z', b"I").await;
+        });
+        let (client, connection) = connected.unwrap();
+        let listener = listener.clone();
+        let task = tokio::spawn(async move { listener.run_connection(client, connection).await });
+        (server, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_restores_subscriptions() {
+        let listener = disconnected_listener();
+        let (mut server, connection) = connect(&listener).await;
+        let (stream, ()) = tokio::join!(
+            listener.subscribe("first", PostgresPayloadType::Text),
+            server.accept_listen("first"),
+        );
+        let mut stream = stream.unwrap();
+
+        drop(server);
+        timeout(DEADLOCK, connection).await.unwrap().unwrap();
+        let (mut server, _connection) = connect(&listener).await;
+        timeout(DEADLOCK, server.accept_listen("first"))
+            .await
+            .unwrap();
+
+        server.notify("first", "hello").await;
+        let received = timeout(DEADLOCK, stream.next()).await.unwrap();
+        assert_eq!(
+            received.unwrap().unwrap(),
+            ConstValue::String("hello".to_string())
+        );
+        let (second, ()) = timeout(DEADLOCK, async {
+            tokio::join!(
+                listener.subscribe("second", PostgresPayloadType::Text),
+                server.accept_listen("second"),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(second.is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn losing_the_connection_fails_a_pending_subscribe() {
+        let listener = disconnected_listener();
+        let (mut server, connection) = connect(&listener).await;
+
+        let (pending, ()) = timeout(DEADLOCK, async {
+            tokio::join!(
+                listener.subscribe("channel", PostgresPayloadType::Text),
+                async move {
+                    server.expect_query("LISTEN \"channel\"").await;
+                    drop(server);
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(pending.is_err());
+        timeout(DEADLOCK, connection).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn subscribe_waits_for_the_next_connection() {
+        let listener = disconnected_listener();
+        let (server, connection) = connect(&listener).await;
+        drop(server);
+        timeout(DEADLOCK, connection).await.unwrap().unwrap();
+
+        let (subscribed, _server) = timeout(DEADLOCK, async {
+            tokio::join!(
+                listener.subscribe("channel", PostgresPayloadType::Text),
+                async {
+                    let (mut server, _) = connect(&listener).await;
+                    server.accept_listen("channel").await;
+                    server
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        assert!(subscribed.is_ok());
     }
 }
