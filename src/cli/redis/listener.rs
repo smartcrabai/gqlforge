@@ -145,25 +145,8 @@ impl RedisListener {
         loop {
             match self.client.get_async_pubsub().await {
                 Ok(pubsub) => {
-                    let (mut new_sink, mut new_stream) = pubsub.split();
-
-                    // Re-subscribe to every channel a caller previously
-                    // registered before publishing the sink, so `subscribe()`
-                    // never races a caller into issuing a `SUBSCRIBE` against
-                    // a connection that hasn't resubscribed the backlog yet.
-                    for entry in self.senders.iter() {
-                        if let Err(e) = new_sink.subscribe(entry.key().as_str()).await {
-                            error!(
-                                error.type = ?e.kind(),
-                                "Failed to re-subscribe to Redis Pub/Sub channel after reconnection"
-                            );
-                        }
-                    }
-
-                    {
-                        let mut sink_guard = self.sink.lock().await;
-                        *sink_guard = Some(Box::new(new_sink));
-                    }
+                    let (new_sink, mut new_stream) = pubsub.split();
+                    self.publish_sink(Box::new(new_sink)).await;
 
                     backoff_ms = INITIAL_RECONNECT_DELAY_MS;
                     info!("Redis Pub/Sub listener connection established");
@@ -206,6 +189,29 @@ impl RedisListener {
                 "Reconnecting Redis Pub/Sub listener in {delay_ms}ms"
             );
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+
+    /// Makes a new connection available to `subscribe()`, after subscribing it
+    /// to every channel that is already registered.
+    async fn publish_sink(&self, mut new_sink: Box<dyn ChannelSink>) {
+        // Copied because a map guard held across an await blocks the thread of
+        // every task that drops a `SubscriptionGuard` in the meantime.
+        let channels: Vec<String> = self.senders.iter().map(|e| e.key().clone()).collect();
+        for channel in &channels {
+            if let Err(e) = new_sink.subscribe(channel).await {
+                error!(
+                    error.type = ?e.kind(),
+                    "Failed to re-subscribe to Redis Pub/Sub channel after reconnection"
+                );
+            }
+        }
+        *self.sink.lock().await = Some(new_sink);
+
+        // A `SubscriptionGuard` dropped during the loop above had no sink to
+        // send its UNSUBSCRIBE to.
+        for channel in channels {
+            unsubscribe_if_unused(channel, self.senders.clone(), self.sink.clone()).await;
         }
     }
 
@@ -719,6 +725,36 @@ mod tests {
         listener.send_notification("channel", "hello".to_string());
         let received = stream.next().now_or_never().flatten().unwrap().unwrap();
         assert_eq!(received, ConstValue::String("hello".to_string()));
+    }
+
+    #[tokio::test]
+    async fn reconnect_resubscribes_registered_channels() {
+        let server = FakeSink::new(1);
+        let listener = RedisListener::new_for_test(None);
+        let _subscription = listener.register_subscriber("channel");
+
+        listener.publish_sink(Box::new(server.clone())).await;
+
+        assert!(server.is_subscribed("channel"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_resubscribe_releases_the_channel() {
+        let server = FakeSink::new(0);
+        let listener = RedisListener::new_for_test(None);
+        let subscription = listener.register_subscriber("channel");
+        let mut publishing = Box::pin(listener.publish_sink(Box::new(server.clone())));
+        assert!((&mut publishing).now_or_never().is_none());
+
+        // On another thread, so that a drop that blocks fails the test
+        // instead of hanging it.
+        let dropped = tokio::task::spawn_blocking(move || drop(subscription));
+        let dropped = tokio::time::timeout(Duration::from_secs(5), dropped).await;
+        assert!(dropped.is_ok(), "disconnecting blocked on the map");
+        server.permits.add_permits(1);
+        publishing.await;
+
+        assert!(!server.is_subscribed("channel"));
     }
 
     #[tokio::test]
