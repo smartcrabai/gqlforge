@@ -71,6 +71,35 @@ cargo test --test postgres_execution_spec
 
 These tests validate SQL DDL parsing and schema generation using the built-in SQL parser. They do **not** require a running PostgreSQL instance.
 
+## Model-Based Tests
+
+`specs/redis_listener.qnt` is a [Quint](https://quint.sh) model of the Redis Pub/Sub listener. A test in `src/cli/redis/listener/mbt.rs` generates traces from it and replays them against the implementation, so `cargo test` requires the Quint CLI:
+
+```bash
+npm install --global @informalsystems/quint
+```
+
+A failing run prints the seed that reproduces it. Set `QUINT_VERBOSE=1` to see each step:
+
+```bash
+QUINT_SEED=<seed> QUINT_VERBOSE=1 cargo test listener_follows_spec
+```
+
+After changing the spec, check its invariants over every reachable state (requires Java):
+
+```bash
+quint verify specs/redis_listener.qnt --invariant=safe --backend=tlc
+```
+
+## Kani Proofs
+
+[Kani](https://model-checking.github.io/kani/) checks the functions in `#[cfg(kani)]` modules for panics and overflows over all inputs:
+
+```bash
+cargo install --locked kani-verifier
+cargo kani --package gqlforge --lib
+```
+
 ## Writing New Tests
 
 When adding a new feature:

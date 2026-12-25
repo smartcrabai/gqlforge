@@ -31,6 +31,10 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
+      # Generates the traces for the model-based tests
+      - name: Install Quint
+        run: npm install --global @informalsystems/quint@0.35.0
+
       - name: Run cargo llvm-cov test
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
 
@@ -44,6 +48,37 @@ jobs:
             token: ${{ secrets.CODECOV_TOKEN }}
             files: lcov.info
             fail_ci_if_error: false
+
+  quint:
+    name: Model Check Quint Specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Quint
+        run: npm install --global @informalsystems/quint@0.35.0
+
+      - name: Check Redis listener spec
+        run: quint verify specs/redis_listener.qnt --invariant=safe --backend=tlc
+
+  kani:
+    name: Kani Proofs
+    runs-on: ubuntu-latest
+    # A proof that is too hard for the solver never finishes
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust Toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.69.0
+          cargo kani setup
+
+      - name: Run Kani
+        run: cargo kani --package gqlforge --lib
 
   check-examples:
     name: Check Examples
