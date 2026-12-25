@@ -60,6 +60,14 @@ pub trait PostgresIO: Send + Sync + 'static {
     }
 }
 
+/// The SQLSTATE of a database error. Unlike its message, it cannot embed
+/// values.
+pub(crate) fn error_kind(error: &tokio_postgres::Error) -> &str {
+    error
+        .code()
+        .map_or("connection", tokio_postgres::error::SqlState::code)
+}
+
 /// Trait for subscribing to `PostgreSQL` LISTEN/NOTIFY channels.
 /// Concrete implementations live in the CLI crate or in test utilities
 /// (mock listener).

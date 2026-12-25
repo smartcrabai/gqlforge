@@ -1,21 +1,23 @@
+use std::time::Duration;
+
 use anyhow::anyhow;
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry::{KeyValue, global};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{
     LogExporter, MetricExporter, SpanExporter, WithExportConfig, WithTonicConfig,
 };
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::logs::{SdkLogger, SdkLoggerProvider};
+use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
-use opentelemetry_sdk::trace::{SdkTracerProvider, Tracer};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use tonic::metadata::MetadataMap;
 use tracing::Subscriber;
 use tracing::level_filters::LevelFilter;
-use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing_subscriber::Layer;
 use tracing_subscriber::filter::dynamic_filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::{Layer, Registry};
 
 use super::metrics::init_metrics;
 use crate::core::blueprint::telemetry::{OtlpExporter, Telemetry, TelemetryExporter};
@@ -23,6 +25,35 @@ use crate::core::runtime::TargetRuntime;
 use crate::core::tracing::{
     default_tracing, default_tracing_gqlforge, get_log_level, gqlforge_filter_target,
 };
+
+/// Upper bound for flushing all pending telemetry on shutdown.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Providers which may still hold unexported telemetry.
+pub struct TelemetryGuard {
+    tracer: Option<SdkTracerProvider>,
+    logger: Option<SdkLoggerProvider>,
+    meter: SdkMeterProvider,
+}
+
+impl TelemetryGuard {
+    /// Flushes traces, logs and metrics, waiting at most five seconds.
+    pub async fn shutdown(self) {
+        let Self { tracer, logger, meter } = self;
+        // provider shutdown blocks the calling thread, while the OTLP
+        // exporters need the async runtime to keep making progress
+        let tasks = [
+            tracer.map(|p| tokio::task::spawn_blocking(move || p.shutdown())),
+            logger.map(|p| tokio::task::spawn_blocking(move || p.shutdown())),
+            Some(tokio::task::spawn_blocking(move || meter.shutdown())),
+        ];
+        let flush = futures_util::future::join_all(tasks.into_iter().flatten());
+
+        if tokio::time::timeout(SHUTDOWN_TIMEOUT, flush).await.is_err() {
+            tracing::warn!("Timed out while flushing telemetry");
+        }
+    }
+}
 
 static RESOURCE: std::sync::LazyLock<Resource> = std::sync::LazyLock::new(|| {
     Resource::builder()
@@ -34,9 +65,7 @@ static RESOURCE: std::sync::LazyLock<Resource> = std::sync::LazyLock::new(|| {
         .build()
 });
 
-fn set_trace_provider(
-    exporter: &TelemetryExporter,
-) -> anyhow::Result<Option<OpenTelemetryLayer<Registry, Tracer>>> {
+fn set_trace_provider(exporter: &TelemetryExporter) -> anyhow::Result<Option<SdkTracerProvider>> {
     let provider = match exporter {
         TelemetryExporter::Stdout(_config) => {
             let exporter = opentelemetry_stdout::SpanExporter::default();
@@ -57,14 +86,12 @@ fn set_trace_provider(
     };
 
     // Set the global tracer provider for context propagation
-    global::set_tracer_provider(provider);
+    global::set_tracer_provider(provider.clone());
 
-    Ok(None)
+    Ok(Some(provider))
 }
 
-fn set_logger_provider(
-    exporter: &TelemetryExporter,
-) -> anyhow::Result<Option<OpenTelemetryTracingBridge<SdkLoggerProvider, SdkLogger>>> {
+fn set_logger_provider(exporter: &TelemetryExporter) -> anyhow::Result<Option<SdkLoggerProvider>> {
     let provider = match exporter {
         TelemetryExporter::Stdout(_config) => {
             let exporter = opentelemetry_stdout::LogExporter::default();
@@ -84,12 +111,10 @@ fn set_logger_provider(
         TelemetryExporter::Prometheus(_) => return Ok(None),
     };
 
-    let otel_tracing_appender = OpenTelemetryTracingBridge::new(&provider);
-
-    Ok(Some(otel_tracing_appender))
+    Ok(Some(provider))
 }
 
-fn set_meter_provider(exporter: &TelemetryExporter) -> anyhow::Result<()> {
+fn set_meter_provider(exporter: &TelemetryExporter) -> anyhow::Result<SdkMeterProvider> {
     let provider = match exporter {
         TelemetryExporter::Stdout(_config) => {
             let exporter = opentelemetry_stdout::MetricExporter::default();
@@ -118,9 +143,9 @@ fn set_meter_provider(exporter: &TelemetryExporter) -> anyhow::Result<()> {
         }
     };
 
-    global::set_meter_provider(provider);
+    global::set_meter_provider(provider.clone());
 
-    Ok(())
+    Ok(provider)
 }
 
 fn build_otlp_span_exporter(
@@ -163,38 +188,56 @@ fn set_tracing_subscriber(subscriber: impl Subscriber + Send + Sync) {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
+/// Installs the global subscriber and exporters.
+///
+/// Returns a guard which has to be shut down to flush pending telemetry, or
+/// `None` if no exporter is configured.
 ///
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-pub async fn init_opentelemetry(config: Telemetry, runtime: &TargetRuntime) -> anyhow::Result<()> {
-    if let Some(export) = &config.export {
-        let _trace_layer = set_trace_provider(export)?;
-        let log_layer = set_logger_provider(export)?;
-        set_meter_provider(export)?;
-
-        global::set_text_map_propagator(TraceContextPropagator::new());
-
-        let subscriber = tracing_subscriber::registry()
-            .with(default_tracing())
-            .with(
-                log_layer.with_filter(dynamic_filter_fn(|_metatada, context| {
-                    // ignore logs that are generated inside tracing::Span since
-                    // they will be logged anyway with
-                    // tracer_provider and log here only the events without
-                    // associated span
-                    context.lookup_current().is_none()
-                })),
-            )
-            .with(gqlforge_filter_target())
-            .with(get_log_level().unwrap_or(LevelFilter::INFO));
-
-        init_metrics(runtime).await?;
-
-        set_tracing_subscriber(subscriber);
-    } else {
+pub async fn init_opentelemetry(
+    config: Telemetry,
+    runtime: &TargetRuntime,
+) -> anyhow::Result<Option<TelemetryGuard>> {
+    let Some(export) = &config.export else {
         set_tracing_subscriber(default_tracing_gqlforge());
-    }
+        return Ok(None);
+    };
 
-    Ok(())
+    let tracer = set_trace_provider(export)?;
+    let logger = set_logger_provider(export)?;
+    let meter = set_meter_provider(export)?;
+
+    global::set_text_map_propagator(TraceContextPropagator::new());
+
+    let log_level = get_log_level().unwrap_or(LevelFilter::INFO);
+    // spans are exported however quiet the logs are configured to be
+    let trace_layer = tracer.as_ref().map(|provider| {
+        tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("gqlforge"))
+            .with_filter(log_level.max(LevelFilter::INFO))
+    });
+    let log_layer = logger.as_ref().map(|provider| {
+        OpenTelemetryTracingBridge::new(provider)
+            // ignore logs that are generated inside tracing::Span since they
+            // will be logged anyway with tracer_provider and log here only the
+            // events without associated span
+            .with_filter(dynamic_filter_fn(|_metadata, context| {
+                context.lookup_current().is_none()
+            }))
+            .with_filter(log_level)
+    });
+
+    let subscriber = tracing_subscriber::registry()
+        .with(trace_layer)
+        .with(default_tracing())
+        .with(log_layer)
+        .with(gqlforge_filter_target());
+
+    init_metrics(runtime).await?;
+
+    set_tracing_subscriber(subscriber);
+
+    Ok(Some(TelemetryGuard { tracer, logger, meter }))
 }

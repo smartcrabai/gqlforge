@@ -162,12 +162,12 @@ impl Response<Bytes> {
                                 status_details.push(decoded);
                             }
                             _ => {
-                                tracing::error!("Error while decoding message: {type_name}");
+                                tracing::error!("Error while decoding gRPC status detail");
                             }
                         },
                         _ => {
                             tracing::error!(
-                                "Error while searching descriptor for message: {type_name}"
+                                "Error while searching descriptor for gRPC status detail"
                             );
                         }
                     }

@@ -92,7 +92,7 @@ impl Tracker {
                 collector.collect(event.clone()).await?;
             }
 
-            tracing::debug!("Event dispatched: {:?}", event);
+            tracing::debug!("Event dispatched: {}", &*event.event_name);
         }
 
         Ok(())

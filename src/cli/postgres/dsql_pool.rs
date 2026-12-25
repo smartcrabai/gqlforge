@@ -34,7 +34,10 @@ impl DsqlManager {
         let (client, connection) = tokio_postgres::connect(&url, tls).await?;
         tokio::spawn(async move {
             if let Err(e) = connection.await {
-                tracing::error!("DSQL connection error: {e}");
+                tracing::error!(
+                    error.type = crate::core::postgres::error_kind(&e),
+                    "DSQL connection error"
+                );
             }
         });
         Ok(client)

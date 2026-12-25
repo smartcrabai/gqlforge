@@ -11,11 +11,12 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use opentelemetry::trace::SpanKind;
 use opentelemetry_semantic_conventions::trace::{
-    HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_VERSION, URL_FULL,
+    HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PROTOCOL_VERSION, SERVER_ADDRESS,
+    SERVER_PORT, URL_SCHEME,
 };
 use reqwest::Client;
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing::Instrument;
 
 use super::HttpIO;
 use crate::core::blueprint::Upstream;
@@ -43,11 +44,19 @@ impl RequestCounter {
             return Self::default();
         }
 
-        let attributes = vec![
-            KeyValue::new(URL_FULL, request.url().to_string()),
+        let url = request.url();
+        let mut attributes = vec![
+            KeyValue::new(URL_SCHEME, url.scheme().to_string()),
+            KeyValue::new(
+                SERVER_ADDRESS,
+                url.host_str().unwrap_or_default().to_string(),
+            ),
             KeyValue::new(HTTP_REQUEST_METHOD, request.method().to_string()),
             KeyValue::new(NETWORK_PROTOCOL_VERSION, format!("{:?}", request.version())),
         ];
+        if let Some(port) = url.port_or_known_default() {
+            attributes.push(KeyValue::new(SERVER_PORT, i64::from(port)));
+        }
 
         Self { attributes: Some(attributes) }
     }
@@ -67,6 +76,40 @@ fn get_response_status(response: &reqwest_middleware::Result<reqwest::Response>)
         Err(err) => err.status().map_or(0, |code| code.as_u16()),
     };
     KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(status_code))
+}
+
+/// Scheme, host and port: the only parts of an upstream URL which are
+/// recorded.
+fn origin(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+fn upstream_span(url: &url::Url, method: &http::Method, version: http::Version) -> tracing::Span {
+    tracing::info_span!(
+        "upstream_request",
+        otel.kind = ?SpanKind::Client,
+        { URL_SCHEME } = url.scheme(),
+        { SERVER_ADDRESS } = url.host_str(),
+        { SERVER_PORT } = url.port_or_known_default(),
+        { HTTP_REQUEST_METHOD } = %method,
+        { NETWORK_PROTOCOL_VERSION } = ?version,
+        { HTTP_RESPONSE_STATUS_CODE } = tracing::field::Empty,
+    )
+}
+
+fn record_status(status: u16) {
+    tracing::Span::current().record(HTTP_RESPONSE_STATUS_CODE, status);
+}
+
+/// The kind of a client error. Its message contains the full URL.
+fn client_error_kind(error: &reqwest_middleware::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "request"
+    }
 }
 
 type GrpcH2Client = H2Client<
@@ -158,52 +201,74 @@ impl NativeHttp {
     }
 }
 
-#[async_trait::async_trait]
-impl HttpIO for NativeHttp {
-    // because of the issue with tracing and clippy - https://github.com/rust-lang/rust-clippy/issues/12281
-    #[tracing::instrument(
-        skip_all,
-        err,
-        fields(
-            otel.name = "upstream_request",
-            otel.kind = ?SpanKind::Client,
-            url.full = %request.url(),
-            http.request.method = %request.method(),
-            network.protocol.version = ?request.version()
-        )
-    )]
-    async fn execute(&self, mut request: reqwest::Request) -> Result<Response<Bytes>> {
-        if self.http2_only {
-            *request.version_mut() = reqwest::Version::HTTP_2;
-        }
-
+impl NativeHttp {
+    async fn send(&self, request: reqwest::Request) -> Result<Response<Bytes>> {
         let mut req_counter = RequestCounter::new(self.enable_telemetry, &request);
 
         tracing::info!(
             "{} {} {:?}",
             request.method(),
-            request.url(),
+            origin(request.url()),
             request.version()
         );
-        tracing::debug!("request: {:?}", request);
         let response = self.client.execute(request).await;
-        tracing::debug!("response: {:?}", response);
 
         req_counter.update(&response);
 
-        if self.enable_telemetry {
-            let status_code_value = match &response {
-                Ok(resp) => resp.status().as_u16(),
-                Err(err) => err.status().map_or(0, |code| code.as_u16()),
-            };
-            tracing::Span::current()
-                .set_attribute(HTTP_RESPONSE_STATUS_CODE, i64::from(status_code_value));
+        let response = response.inspect_err(|error| {
+            tracing::error!(
+                error.type = client_error_kind(error),
+                "upstream request failed"
+            );
+        })?;
+        record_status(response.status().as_u16());
+
+        Response::from_reqwest_with_error_handling(response)
+            .await
+            .inspect_err(|error| {
+                tracing::error!(
+                    error.type = crate::core::ir::Error::kind_of(error),
+                    "upstream request failed"
+                );
+            })
+    }
+
+    async fn send_h2(
+        h2_client: &GrpcH2Client,
+        url: &str,
+        headers: http::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<Response<Bytes>> {
+        let mut req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(url)
+            .body(Full::new(Bytes::from(body)))?;
+        *req.headers_mut() = headers;
+
+        let resp = h2_client.request(req).await?;
+        let status = resp.status();
+        record_status(status.as_u16());
+        let mut resp_headers = resp.headers().clone();
+        let collected = resp.into_body().collect().await?;
+        // Merge HTTP/2 trailers into headers for gRPC trailers-only
+        // responses
+        if let Some(trailers) = collected.trailers().cloned() {
+            resp_headers.extend(trailers);
+        }
+        let body = collected.to_bytes();
+        Ok(Response { status, headers: resp_headers, body })
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpIO for NativeHttp {
+    async fn execute(&self, mut request: reqwest::Request) -> Result<Response<Bytes>> {
+        if self.http2_only {
+            *request.version_mut() = reqwest::Version::HTTP_2;
         }
 
-        // Get the response
-        let response = response?;
-
-        Response::from_reqwest_with_error_handling(response).await
+        let span = upstream_span(request.url(), request.method(), request.version());
+        self.send(request).instrument(span).await
     }
 
     async fn execute_raw(&self, mut request: reqwest::Request) -> Result<reqwest::Response> {
@@ -211,15 +276,26 @@ impl HttpIO for NativeHttp {
             *request.version_mut() = reqwest::Version::HTTP_2;
         }
 
-        tracing::info!(
-            "streaming {} {} {:?}",
-            request.method(),
-            request.url(),
-            request.version()
-        );
+        let span = upstream_span(request.url(), request.method(), request.version());
+        async {
+            tracing::info!(
+                "streaming {} {} {:?}",
+                request.method(),
+                origin(request.url()),
+                request.version()
+            );
 
-        let response = self.client.execute(request).await?;
-        Ok(response)
+            let response = self.client.execute(request).await.inspect_err(|error| {
+                tracing::error!(
+                    error.type = client_error_kind(error),
+                    "upstream request failed"
+                );
+            })?;
+            record_status(response.status().as_u16());
+            Ok(response)
+        }
+        .instrument(span)
+        .await
     }
 
     async fn execute_h2(
@@ -229,24 +305,18 @@ impl HttpIO for NativeHttp {
         body: Vec<u8>,
     ) -> Result<Response<Bytes>> {
         if let Some(ref h2_client) = self.h2_client {
-            let mut req = http::Request::builder()
-                .method(http::Method::POST)
-                .uri(url)
-                .body(Full::new(Bytes::from(body)))?;
-            *req.headers_mut() = headers;
-
-            tracing::info!("h2 POST {}", url);
-            let resp = h2_client.request(req).await?;
-            let status = resp.status();
-            let mut resp_headers = resp.headers().clone();
-            let collected = resp.into_body().collect().await?;
-            // Merge HTTP/2 trailers into headers for gRPC trailers-only
-            // responses
-            if let Some(trailers) = collected.trailers().cloned() {
-                resp_headers.extend(trailers);
+            let parsed: url::Url = url.parse()?;
+            let span = upstream_span(&parsed, &http::Method::POST, http::Version::HTTP_2);
+            async {
+                tracing::info!("h2 POST {}", origin(&parsed));
+                Self::send_h2(h2_client, url, headers, body)
+                    .await
+                    .inspect_err(|_| {
+                        tracing::error!(error.type = "request", "upstream request failed");
+                    })
             }
-            let body = collected.to_bytes();
-            Ok(Response { status, headers: resp_headers, body })
+            .instrument(span)
+            .await
         } else {
             // Fallback to reqwest (used in tests without h2_client)
             let mut req = reqwest::Request::new(reqwest::Method::POST, url.parse()?);

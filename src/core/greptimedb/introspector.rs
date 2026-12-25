@@ -20,7 +20,10 @@ pub async fn introspect(connection_url: &str) -> Result<DatabaseSchema> {
 
     tokio::spawn(async move {
         if let Err(error) = connection.await {
-            tracing::error!("GreptimeDB connection error: {error}");
+            tracing::error!(
+                error.type = crate::core::postgres::error_kind(&error),
+                "GreptimeDB connection error"
+            );
         }
     });
 
