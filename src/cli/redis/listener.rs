@@ -132,8 +132,7 @@ impl RedisListener {
                     for entry in self.senders.iter() {
                         if let Err(e) = new_sink.subscribe(entry.key().as_str()).await {
                             error!(
-                                error = %e,
-                                channel = %entry.key(),
+                                error.type = ?e.kind(),
                                 "Failed to re-subscribe to Redis Pub/Sub channel after reconnection"
                             );
                         }
@@ -153,8 +152,7 @@ impl RedisListener {
                             match msg.get_payload::<String>() {
                                 Ok(payload) => self.send_notification(&channel, payload),
                                 Err(e) => warn!(
-                                    error = %e,
-                                    channel = %channel,
+                                    error.type = ?e.kind(),
                                     "Failed to decode Redis Pub/Sub payload as a UTF-8 string"
                                 ),
                             }
@@ -173,7 +171,7 @@ impl RedisListener {
                 }
                 Err(e) => {
                     error!(
-                        error = %e,
+                        error.type = ?e.kind(),
                         "Failed to open Redis Pub/Sub connection"
                     );
                 }
@@ -206,24 +204,14 @@ impl RedisListener {
         if let Some(tx) = self.senders.get(channel) {
             match tx.send(payload) {
                 Ok(n) => {
-                    trace!(
-                        channel = %channel,
-                        receivers = n,
-                        "Sent message to broadcast channel"
-                    );
+                    trace!(receivers = n, "Sent message to broadcast channel");
                 }
                 Err(_send_err) => {
-                    trace!(
-                        channel = %channel,
-                        "Message dropped: no receivers for channel"
-                    );
+                    trace!("Message dropped: no receivers for channel");
                 }
             }
         } else {
-            trace!(
-                channel = %channel,
-                "Message for untracked channel, ignoring"
-            );
+            trace!("Message for untracked channel, ignoring");
         }
     }
 
@@ -330,8 +318,7 @@ impl Drop for SubscriptionGuard {
                         && let Err(e) = sink.unsubscribe(&channel).await
                     {
                         warn!(
-                            error = %e,
-                            channel = %channel,
+                            error.type = ?e.kind(),
                             "Failed to UNSUBSCRIBE from Redis Pub/Sub channel after last subscriber disconnected"
                         );
                     }
@@ -339,7 +326,6 @@ impl Drop for SubscriptionGuard {
             }
             Err(_) => {
                 warn!(
-                    channel = %channel,
                     "No Tokio runtime available to send Redis UNSUBSCRIBE after last subscriber disconnected"
                 );
             }
@@ -429,7 +415,7 @@ impl RedisListenerIO for RedisListener {
                 match client.get_multiplexed_async_connection_with_config(&conn_config).await {
                     Ok(mut conn) => {
                         backoff_ms = INITIAL_RECONNECT_DELAY_MS;
-                        info!(key = %key, "Redis XREAD connection established");
+                        info!("Redis XREAD connection established");
 
                         loop {
                             // `StreamReadReply::from_redis_value` treats a
@@ -472,7 +458,7 @@ impl RedisListenerIO for RedisListener {
                                     // This mirrors `PostgresListener`, which
                                     // never lets a dropped connection
                                     // terminate the client-facing stream.
-                                    warn!(error = %e, key = %key, "XREAD failed, will reconnect from last delivered id");
+                                    warn!(error.type = ?e.kind(), "XREAD failed, will reconnect from last delivered id");
                                     break;
                                 }
                                 Err(e) => {
@@ -484,7 +470,7 @@ impl RedisListenerIO for RedisListener {
                                     // while subscribers receive nothing.
                                     // Surface it and end the stream so the
                                     // misconfiguration is visible instead.
-                                    error!(error = %e, key = %key, "XREAD failed with a non-transient error, ending stream");
+                                    error!(error.type = ?e.kind(), "XREAD failed with a non-transient error, ending stream");
                                     yield Err(anyhow!(
                                         "XREAD failed for key '{key}': {e}"
                                     ));
@@ -494,13 +480,13 @@ impl RedisListenerIO for RedisListener {
                         }
                     }
                     Err(e) => {
-                        warn!(error = %e, key = %key, "Failed to connect to Redis for XREAD, will retry");
+                        warn!(error.type = ?e.kind(), "Failed to connect to Redis for XREAD, will retry");
                     }
                 }
 
                 let delay_ms = jittered_delay_ms(backoff_ms);
                 backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_DELAY_MS);
-                warn!(delay_ms = delay_ms, key = %key, "Reconnecting Redis XREAD in {delay_ms}ms");
+                warn!(delay_ms = delay_ms, "Reconnecting Redis XREAD in {delay_ms}ms");
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
         };
