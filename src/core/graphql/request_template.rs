@@ -4,7 +4,6 @@ use std::hash::{Hash, Hasher};
 use derive_setters::Setters;
 use gqlforge_hasher::GqlforgeHasher;
 use http::header::{HeaderMap, HeaderValue};
-use tracing::info;
 
 use crate::core::config::{GraphQLOperationType, KeyValue};
 use crate::core::has_headers::HasHeaders;
@@ -162,7 +161,6 @@ impl RequestTemplate {
 
         let query =
             format!(r#"{{ "query": "{operation_type} {{ {operation} {selection_set} }}" }}"#);
-        info!("Query {} ", query);
         query
     }
 

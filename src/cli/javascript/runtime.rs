@@ -17,10 +17,12 @@ thread_local! {
 
 #[rquickjs::function]
 fn qjs_print(msg: String, is_err: bool) {
+    // scripts receive requests and responses, so what they print is not
+    // recorded
     if is_err {
-        tracing::error!("{}", msg);
+        tracing::error!("Script wrote {} bytes to console.error", msg.len());
     } else {
-        tracing::info!("{}", msg);
+        tracing::info!("Script wrote {} bytes to console.log", msg.len());
     }
     drop(msg);
 }

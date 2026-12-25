@@ -40,6 +40,32 @@ pub enum Error {
     Entity(String),
 }
 
+impl Error {
+    /// A value-free name of the error, safe to record in logs and telemetry.
+    /// The message itself can embed request or upstream data.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Error::IO(_) => "io",
+            Error::HTTP { .. } => "http",
+            Error::GRPC { .. } => "grpc",
+            Error::APIValidation(_) => "api_validation",
+            Error::ExprEval(_) => "expr_eval",
+            Error::Deserialize(_) => "deserialize",
+            Error::Auth(_) => "auth",
+            Error::Worker(_) => "worker",
+            Error::Cache(_) => "cache",
+            Error::Entity(_) => "entity",
+        }
+    }
+
+    /// Same as [`Error::kind`] for errors which are wrapped in `anyhow`.
+    #[must_use]
+    pub fn kind_of(error: &anyhow::Error) -> &'static str {
+        error.downcast_ref::<Error>().map_or("other", Error::kind)
+    }
+}
+
 impl Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Errata::from(self.to_owned()).fmt(f)

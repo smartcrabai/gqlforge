@@ -12,7 +12,7 @@ use tokio_postgres::AsyncMessage;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::core::config::PostgresPayloadType;
-use crate::core::postgres::{PostgresListenerIO, quote_ident};
+use crate::core::postgres::{PostgresListenerIO, error_kind, quote_ident};
 
 const BROADCAST_CAPACITY: usize = 256;
 const INITIAL_RECONNECT_DELAY_MS: u64 = 1000;
@@ -77,18 +77,14 @@ impl PostgresListener {
                                     self.send_notification(&channel, payload);
                                 }
                                 Some(Ok(AsyncMessage::Notice(notice))) => {
-                                    debug!(
-                                        severity = %notice.severity(),
-                                        message = %notice.message(),
-                                        "PostgreSQL notice"
-                                    );
+                                    debug!(severity = %notice.severity(), "PostgreSQL notice");
                                 }
                                 Some(Ok(_)) => {
                                     trace!("PostgreSQL async message");
                                 }
                                 Some(Err(e)) => {
                                     error!(
-                                        error = %e,
+                                        error.type = error_kind(&e),
                                         "PostgreSQL connection lost, will reconnect"
                                     );
                                     break;
@@ -102,7 +98,7 @@ impl PostgresListener {
                     }
                     Err(e) => {
                         error!(
-                            error = %e,
+                            error.type = error_kind(&e),
                             "Failed to connect to PostgreSQL listener"
                         );
                     }
@@ -154,8 +150,7 @@ impl PostgresListener {
             let query = format!("LISTEN {}", quote_ident(entry.key()));
             if let Err(e) = client.batch_execute(&query).await {
                 error!(
-                    error = %e,
-                    channel = %entry.key(),
+                    error.type = error_kind(&e),
                     "Failed to re-issue LISTEN after reconnection"
                 );
             }
@@ -166,24 +161,14 @@ impl PostgresListener {
         if let Some(tx) = self.senders.get(channel) {
             match tx.send(payload) {
                 Ok(n) => {
-                    trace!(
-                        channel = %channel,
-                        receivers = n,
-                        "Sent notification to broadcast channel"
-                    );
+                    trace!(receivers = n, "Sent notification to broadcast channel");
                 }
                 Err(_send_err) => {
-                    trace!(
-                        channel = %channel,
-                        "Notification dropped: no receivers for channel"
-                    );
+                    trace!("Notification dropped: no receivers for channel");
                 }
             }
         } else {
-            trace!(
-                channel = %channel,
-                "Notification for untracked channel, ignoring"
-            );
+            trace!("Notification for untracked channel, ignoring");
         }
     }
 }
