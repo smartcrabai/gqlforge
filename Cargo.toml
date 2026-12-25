@@ -367,7 +367,6 @@ github-attestations = true
 hosting = ["github"]
 installers = ["shell", "homebrew"]
 pr-run-mode = "plan"
-publish-jobs = ["homebrew"]
 tap = "smartcrabai/homebrew-tap"
 targets = [
   "x86_64-apple-darwin",
